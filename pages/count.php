@@ -110,7 +110,7 @@ $items = $pdo->query("
                 </div>
 
                 <div class="divide-y divide-stone-200 dark:divide-stone-800" id="items-container">
-                    <!-- Populated dynamically via JS from PHP array or localStorage cache -->
+                    <!-- Populated dynamically via JS from PHP array or Dexie IndexedDB cache -->
                 </div>
             </div>
 
@@ -177,37 +177,10 @@ $items = $pdo->query("
         const CSRF_TOKEN = <?= json_encode(getCsrfToken()) ?>;
     </script>
 
-    <!-- Offline logic and navigator.onLine monitoring -->
+    <!-- Offline logic unified on Dexie IndexedDB (AsteriskoOfflineDB) -->
     <script>
-        (function() {
-            // Storage keys
-            const CACHE_ITEMS_KEY = 'asterisko_cached_stock_items';
-            const QUEUE_KEY = 'asterisko_offline_sync_queue';
-
-            // Cache server items into localStorage for full offline availability
-            if (Array.isArray(SERVER_ITEMS) && SERVER_ITEMS.length > 0) {
-                localStorage.setItem(CACHE_ITEMS_KEY, JSON.stringify(SERVER_ITEMS));
-            }
-
-            // Retrieve items from server payload or fallback to offline cached items
-            function getCatalogItems() {
-                if (Array.isArray(SERVER_ITEMS) && SERVER_ITEMS.length > 0) {
-                    return SERVER_ITEMS;
-                }
-                const cached = localStorage.getItem(CACHE_ITEMS_KEY);
-                return cached ? JSON.parse(cached) : [];
-            }
-
-            // Offline queue helpers
-            function getOfflineQueue() {
-                const q = localStorage.getItem(QUEUE_KEY);
-                return q ? JSON.parse(q) : [];
-            }
-
-            function saveOfflineQueue(queue) {
-                localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
-                updateQueueUI();
-            }
+        (async function() {
+            let catalog = Array.isArray(SERVER_ITEMS) && SERVER_ITEMS.length > 0 ? [...SERVER_ITEMS] : [];
 
             // UI Elements
             const networkBanner = document.getElementById('network-banner');
@@ -230,13 +203,30 @@ $items = $pdo->query("
             const btnClearQueue = document.getElementById('btn-clear-queue');
             const batchReasonInput = document.getElementById('batch-reason');
             const footerStatusText = document.getElementById('footer-status-text');
+            const itemsCountBadge = document.getElementById('items-count-badge');
+
+            async function initCatalogStore() {
+                if (typeof migrateLegacyCountQueue === 'function') {
+                    await migrateLegacyCountQueue();
+                }
+                if (catalog.length > 0 && typeof hydrateLocalDatabase === 'function') {
+                    await hydrateLocalDatabase([], catalog);
+                } else if (catalog.length === 0 && typeof getCachedStockItems === 'function') {
+                    catalog = await getCachedStockItems();
+                }
+                if (itemsCountBadge) {
+                    itemsCountBadge.textContent = `${catalog.length} items loaded`;
+                }
+            }
 
             // 1. Monitor network connectivity using navigator.onLine
-            function updateNetworkStatus() {
+            async function updateNetworkStatus() {
                 const isOnline = navigator.onLine;
+                const queue = typeof getPendingOutboxEntries === 'function'
+                    ? await getPendingOutboxEntries('stock_count')
+                    : [];
 
                 if (isOnline) {
-                    // Online styling
                     networkBanner.className = "rounded-xl p-3.5 transition-all duration-300 flex items-center justify-between shadow-sm border bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200";
                     networkPing.className = "animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 bg-emerald-400";
                     networkDot.className = "relative inline-flex rounded-full h-3 w-3 bg-emerald-500";
@@ -244,42 +234,50 @@ $items = $pdo->query("
                     networkDesc.textContent = "Connected to Asterisko server. Closing counts will sync immediately.";
                     footerStatusText.textContent = "Online. Submissions sync directly to database and audit trail.";
 
-                    // Auto-sync pending queue if items exist
-                    const queue = getOfflineQueue();
                     if (queue.length > 0) {
                         btnSyncQueue.classList.remove('hidden');
-                        triggerQueueSync();
                     } else {
                         btnSyncQueue.classList.add('hidden');
                     }
                 } else {
-                    // Offline styling
                     networkBanner.className = "rounded-xl p-3.5 transition-all duration-300 flex items-center justify-between shadow-sm border bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200";
                     networkPing.className = "hidden";
                     networkDot.className = "relative inline-flex rounded-full h-3 w-3 bg-amber-500";
                     networkTitle.textContent = "Offline Mode (navigator.onLine = false)";
-                    networkDesc.textContent = "No internet connection detected. Counts will be queued locally and synced once reconnected.";
+                    networkDesc.textContent = "No internet connection detected. Counts will be queued in IndexedDB and synced once reconnected.";
                     btnSyncQueue.classList.add('hidden');
-                    footerStatusText.textContent = "Offline mode active. Submitting will store data in safe local storage.";
+                    footerStatusText.textContent = "Offline mode active. Submitting will store data safely in local IndexedDB.";
                 }
 
-                updateQueueUI();
+                await updateQueueUI();
             }
 
             // Listen for browser online / offline network events
-            window.addEventListener('online', () => {
+            window.addEventListener('online', async () => {
                 showAlert('success', 'Network restored! You are back online. Checking pending sync queue...');
-                updateNetworkStatus();
+                await updateNetworkStatus();
             });
 
-            window.addEventListener('offline', () => {
-                showAlert('warning', 'Network connection lost. Switched to local offline mode.');
-                updateNetworkStatus();
+            window.addEventListener('offline', async () => {
+                showAlert('warning', 'Network connection lost. Switched to local IndexedDB offline mode.');
+                await updateNetworkStatus();
+            });
+
+            // Sync UI automatically when shared offline-engine updates or syncs the outbox
+            window.addEventListener('asterisko:outbox-updated', () => {
+                updateQueueUI();
+            });
+
+            window.addEventListener('asterisko:outbox-synced', async (event) => {
+                const detail = event.detail || {};
+                if (Array.isArray(detail.results) && detail.results.length > 0) {
+                    updateCatalogFromResults(detail.results);
+                    renderItems();
+                }
+                await updateNetworkStatus();
             });
 
             // 2. Render item list with real-time variance calculation
-            const catalog = getCatalogItems();
-
             function renderItems() {
                 itemsContainer.innerHTML = '';
 
@@ -430,9 +428,11 @@ $items = $pdo->query("
                         const count = parseFloat(rawVal);
                         if (!isNaN(count) && count >= 0) {
                             const itemId = parseInt(input.dataset.itemId, 10);
+                            const sysStock = parseFloat(input.dataset.systemStock);
                             entries.push({
                                 item_id: itemId,
                                 physical_count: count,
+                                cached_stock: !isNaN(sysStock) ? sysStock : undefined,
                                 notes: noteMap[itemId] || ''
                             });
                         }
@@ -540,27 +540,27 @@ $items = $pdo->query("
             }
 
             async function dispatchSyncPayload(payload) {
-                // Check connectivity
                 if (navigator.onLine) {
                     setSubmitting(true);
                     try {
                         const result = await sendSyncPayload(payload);
                         showAlert('success', `Success! Synchronized ${result.summary.total_items} items. Discrepancies logged: ${result.summary.discrepancies}.`);
-                        
-                        // Update local system recorded stock with new values
+
                         updateCatalogFromResults(result.results);
+                        if (typeof updateLocalStockFromSyncResults === 'function') {
+                            await updateLocalStockFromSyncResults(result.results);
+                        }
                         renderItems();
                     } catch (err) {
-                        console.warn("Direct sync failed. Enqueueing to offline storage:", err);
-                        enqueueOffline(payload);
-                        showAlert('warning', `Network glitch during sync (${err.message}). Count has been safely saved to your offline queue.`);
+                        console.warn("Direct sync failed. Enqueueing to Dexie IndexedDB outbox:", err);
+                        await enqueueOffline(payload);
+                        showAlert('warning', `Network glitch during sync (${err.message}). Count has been safely saved to IndexedDB outbox.`);
                     } finally {
                         setSubmitting(false);
                     }
                 } else {
-                    // Fully offline
-                    enqueueOffline(payload);
-                    showAlert('warning', `You are currently offline. Count safely stored in local queue. It will auto-sync when connection returns.`);
+                    await enqueueOffline(payload);
+                    showAlert('warning', 'You are currently offline. Count safely stored in IndexedDB outbox and will auto-sync when connection returns.');
                 }
             }
 
@@ -583,58 +583,52 @@ $items = $pdo->query("
                 return data;
             }
 
-            // Enqueue into localStorage
-            function enqueueOffline(payload) {
-                const queue = getOfflineQueue();
-                queue.push(payload);
-                saveOfflineQueue(queue);
+            // Enqueue into shared Dexie IndexedDB outbox
+            async function enqueueOffline(payload) {
+                if (typeof queueOfflineStockCount === 'function') {
+                    await queueOfflineStockCount(payload);
+                }
+                await updateQueueUI();
             }
 
-            // Background queue synchronization when reconnected
+            // Background queue synchronization using shared offline-engine outbox
             async function triggerQueueSync() {
-                const queue = getOfflineQueue();
-                if (queue.length === 0 || !navigator.onLine) return;
+                if (!navigator.onLine || typeof syncOfflineOutbox !== 'function') return;
 
                 btnSyncQueue.disabled = true;
                 btnSyncQueue.textContent = "Syncing...";
 
-                let successCount = 0;
-                const remainingQueue = [];
-
-                for (let i = 0; i < queue.length; i++) {
-                    const itemPayload = queue[i];
-                    try {
-                        const res = await sendSyncPayload(itemPayload);
-                        successCount++;
-                        updateCatalogFromResults(res.results);
-                    } catch (err) {
-                        console.error("Queue item failed to sync:", err);
-                        remainingQueue.push(itemPayload);
+                try {
+                    const syncRes = await syncOfflineOutbox({ csrfToken: CSRF_TOKEN });
+                    if (syncRes && Array.isArray(syncRes.results) && syncRes.results.length > 0) {
+                        updateCatalogFromResults(syncRes.results);
+                        renderItems();
                     }
+                    if (syncRes && syncRes.synced > 0) {
+                        showAlert('success', `Offline queue processed: Synchronized ${syncRes.synced} queued submission(s).`);
+                    } else if (syncRes && syncRes.error) {
+                        const msg = syncRes.error.error || syncRes.error.message || 'Some queued entries could not sync.';
+                        showAlert('warning', `Sync warning: ${msg}`);
+                    }
+                } finally {
+                    btnSyncQueue.disabled = false;
+                    btnSyncQueue.innerHTML = `
+                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                        </svg>
+                        Sync Offline Queue
+                    `;
+                    await updateNetworkStatus();
                 }
-
-                saveOfflineQueue(remainingQueue);
-                btnSyncQueue.disabled = false;
-                btnSyncQueue.innerHTML = `
-                    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                    </svg>
-                    Sync Offline Queue
-                `;
-
-                if (successCount > 0) {
-                    showAlert('success', `Offline queue processed: Synchronized ${successCount} queued closing count submission(s).`);
-                    renderItems();
-                }
-
-                updateNetworkStatus();
             }
 
             btnSyncQueue.addEventListener('click', triggerQueueSync);
 
-            // Update UI for offline queue
-            function updateQueueUI() {
-                const queue = getOfflineQueue();
+            // Update UI for offline queue from IndexedDB
+            async function updateQueueUI() {
+                const queue = typeof getPendingOutboxEntries === 'function'
+                    ? await getPendingOutboxEntries('stock_count')
+                    : [];
                 if (queue.length > 0) {
                     pendingBadge.classList.remove('hidden');
                     pendingCountEl.textContent = queue.length;
@@ -650,14 +644,17 @@ $items = $pdo->query("
                 }
             }
 
-            btnClearQueue.addEventListener('click', () => {
+            btnClearQueue.addEventListener('click', async () => {
                 if (confirm("Are you sure you want to discard unsynced offline counts?")) {
-                    saveOfflineQueue([]);
-                    showAlert('info', 'Offline queue has been cleared.');
+                    if (typeof clearPendingOutboxEntries === 'function') {
+                        await clearPendingOutboxEntries('stock_count');
+                    }
+                    await updateQueueUI();
+                    showAlert('info', 'Offline count queue has been cleared.');
                 }
             });
 
-            // Update catalog in memory & localStorage after successful sync
+            // Update catalog in memory after successful sync
             function updateCatalogFromResults(syncedItems) {
                 if (!Array.isArray(syncedItems)) return;
                 const map = {};
@@ -668,8 +665,6 @@ $items = $pdo->query("
                         item.quantity = map[item.id];
                     }
                 });
-
-                localStorage.setItem(CACHE_ITEMS_KEY, JSON.stringify(catalog));
             }
 
             // Notification alert helper
@@ -710,9 +705,10 @@ $items = $pdo->query("
                 });
             }
 
-            // Initial render and status check
+            // Initial load from server / IndexedDB and status check
+            await initCatalogStore();
             renderItems();
-            updateNetworkStatus();
+            await updateNetworkStatus();
         })();
     </script>
 </body>

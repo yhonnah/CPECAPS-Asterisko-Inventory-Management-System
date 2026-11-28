@@ -10,3 +10,6 @@ backups/*.sql
 !backups/.gitkeep
 uploads/invoices/*
 !uploads/invoices/.gitkeep
+
+.vercel
+.env*

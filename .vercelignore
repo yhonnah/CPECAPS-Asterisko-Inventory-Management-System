@@ -1,0 +1,9 @@
+.env
+.git
+.vercel
+scratch/
+logs/
+backups/
+*.zip
+*.xlsx
+*.pdf

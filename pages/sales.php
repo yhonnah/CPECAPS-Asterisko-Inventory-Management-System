@@ -1832,11 +1832,13 @@ $activePage = 'sales';
 
         async function validateTicketSubmit(event) {
             if (ticket.length === 0) {
+                if (event) event.preventDefault();
                 alert('Your sales ticket is empty.');
                 return false;
             }
             const btnComplete = document.getElementById('btn-complete-ticket');
             if (btnComplete.disabled) {
+                if (event) event.preventDefault();
                 alert('Cannot complete sale: Insufficient stock for one or more ingredients in this ticket. Please adjust quantities.');
                 return false;
             }
@@ -1846,10 +1848,11 @@ $activePage = 'sales';
                 if (event) event.preventDefault();
                 const totalCups = ticket.reduce((sum, item) => sum + item.qty, 0);
                 const totalPrice = ticket.reduce((sum, item) => sum + (item.price * item.qty), 0);
+                const offlineOrderNum = 'TKT-OFF-' + Date.now().toString(36).toUpperCase() + '-' + Math.random().toString(36).slice(2, 5).toUpperCase();
 
                 try {
                     await queueOfflineCoffeeOrder({
-                        orderNumber: 'TKT-OFF-' + Date.now().toString().slice(-6),
+                        orderNumber: offlineOrderNum,
                         items: [...ticket],
                         totalAmount: totalPrice,
                         itemsCount: totalCups,
@@ -1866,16 +1869,21 @@ $activePage = 'sales';
                 return false;
             }
 
-            return confirm('Complete this sales ticket and automatically deduct all required stock ingredients?');
+            if (!confirm('Complete this sales ticket and automatically deduct all required stock ingredients?')) {
+                if (event) event.preventDefault();
+                return false;
+            }
+            return true;
         }
 
         // Offline-Aware Quick Brew Handler
         async function handleQuickBrewSubmit(event, drink) {
             if (!navigator.onLine) {
                 if (event) event.preventDefault();
+                const offlineOrderNum = 'ORD-OFF-' + Date.now().toString(36).toUpperCase() + '-' + Math.random().toString(36).slice(2, 5).toUpperCase();
                 try {
                     await queueOfflineCoffeeOrder({
-                        orderNumber: 'ORD-OFF-' + Date.now().toString().slice(-6),
+                        orderNumber: offlineOrderNum,
                         items: [{
                             id: drink.id,
                             name: drink.name,
@@ -1896,7 +1904,11 @@ $activePage = 'sales';
                 }
                 return false;
             }
-            return confirm(`Brew and deduct stock for 1x ${drink.name}?`);
+            if (!confirm(`Brew and deduct stock for 1x ${drink.name}?`)) {
+                if (event) event.preventDefault();
+                return false;
+            }
+            return true;
         }
 
         // -------------------------------------------------------------

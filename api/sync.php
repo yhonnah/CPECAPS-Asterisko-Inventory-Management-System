@@ -78,15 +78,6 @@ if (empty($orders) && empty($items)) {
     exit;
 }
 
-if (empty($items)) {
-    http_response_code(400);
-    echo json_encode([
-        'success' => false,
-        'error' => 'Items list is empty.'
-    ]);
-    exit;
-}
-
 try {
     $pdo = ensureDbConnection();
     $pdo->beginTransaction();
@@ -102,6 +93,13 @@ try {
     // -------------------------------------------------------------
     if (!empty($orders)) {
         $stmtCheckOrder = $pdo->prepare("SELECT id FROM coffee_orders WHERE order_number = ? LIMIT 1");
+        $stmtCheckOrderUuid = $pdo->prepare("SELECT id FROM audit_logs WHERE reason LIKE ? LIMIT 1");
+        $stmtFetchRecipe = $pdo->prepare("
+            SELECT mii.stock_item_id, mii.quantity_required, mii.unit, si.NAME AS stock_name
+            FROM menu_item_ingredients mii
+            JOIN stock_items si ON si.id = mii.stock_item_id
+            WHERE mii.menu_item_id = ?
+        ");
         $stmtInsertOrder = $pdo->prepare("
             INSERT INTO coffee_orders (order_number, order_type, total_amount, items_count, notes, served_by, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -123,21 +121,29 @@ try {
 
         foreach ($orders as $ord) {
             $orderNum = trim($ord['order_number'] ?? ('ORD-SYNC-' . date('Ymd') . '-' . substr(uniqid(), -4)));
-            $uuid = trim($ord['uuid'] ?? '');
-            
-            // Idempotency check: Skip if already inserted
+            $uuid = trim((string)($ord['uuid'] ?? ''));
+
+            // Idempotency check: Skip if order_number or order UUID already recorded
             $stmtCheckOrder->execute([$orderNum]);
             if ($stmtCheckOrder->fetchColumn()) {
                 continue;
             }
+            if ($uuid !== '') {
+                $stmtCheckOrderUuid->execute(["%[UUID: {$uuid}]%"]);
+                if ($stmtCheckOrderUuid->fetchColumn()) {
+                    continue;
+                }
+            }
 
-            $orderType = $ord['order_type'] ?? 'coffee_drink';
+            $orderType = ($ord['order_type'] ?? 'coffee_drink') === 'manual_deduction' ? 'manual_deduction' : 'coffee_drink';
             $totalAmount = max(0, (float)($ord['total_amount'] ?? 0));
             $itemsCount = max(1, (int)($ord['items_count'] ?? 1));
             $notes = trim($ord['notes'] ?? 'Offline Terminal Order');
             $servedBy = trim($ord['served_by'] ?? $username);
-            $createdAt = !empty($ord['created_at']) ? $ord['created_at'] : date('Y-m-d H:i:s');
-            $saleDate = date('Y-m-d', strtotime($createdAt));
+            $createdAtRaw = !empty($ord['created_at']) ? (string)$ord['created_at'] : date('Y-m-d H:i:s');
+            $createdTs = strtotime($createdAtRaw) ?: time();
+            $createdAt = date('Y-m-d H:i:s', $createdTs);
+            $saleDate = date('Y-m-d', $createdTs);
 
             // Insert Coffee Order
             $stmtInsertOrder->execute([$orderNum, $orderType, $totalAmount, $itemsCount, $notes, $servedBy, $createdAt]);
@@ -150,34 +156,41 @@ try {
             foreach ($orderLines as $line) {
                 $menuId = !empty($line['id']) ? (int)$line['id'] : null;
                 $lineName = trim($line['name'] ?? 'Drink Item');
+                $addonsLabel = trim((string)($line['addons_label'] ?? $line['addonsLabel'] ?? ''));
+                if ($addonsLabel !== '' && !str_ends_with($lineName, "({$addonsLabel})")) {
+                    $lineName = "{$lineName} ({$addonsLabel})";
+                }
                 $lineQty = max(1, (int)($line['qty'] ?? 1));
                 $linePrice = max(0, (float)($line['price'] ?? 0));
                 $subtotal = round($lineQty * $linePrice, 2);
 
                 $lineDeductions = [];
-                // If ingredients were included in payload
-                if (!empty($line['ingredients']) && is_array($line['ingredients'])) {
-                    foreach ($line['ingredients'] as $ing) {
-                        $sId = (int)($ing['stock_item_id'] ?? $ing['id'] ?? 0);
-                        $req = round((float)($ing['quantity_required'] ?? $ing['amount'] ?? 0) * $lineQty, 4);
-                        if ($sId > 0 && $req > 0) {
-                            if (!isset($stockDeltas[$sId])) {
-                                $stockDeltas[$sId] = [
-                                    'needed' => 0,
-                                    'unit' => $ing['unit'] ?? $ing['stock_unit'] ?? 'units',
-                                    'name' => $ing['stock_name'] ?? $ing['name'] ?? ''
-                                ];
-                            }
-                            $stockDeltas[$sId]['needed'] += $req;
-                            $lineDeductions[] = "-{$req} {$stockDeltas[$sId]['unit']} (ID: {$sId})";
+                $lineIngredients = (!empty($line['ingredients']) && is_array($line['ingredients'])) ? $line['ingredients'] : [];
+                if (empty($lineIngredients) && $menuId) {
+                    $stmtFetchRecipe->execute([$menuId]);
+                    $lineIngredients = $stmtFetchRecipe->fetchAll(PDO::FETCH_ASSOC);
+                }
+
+                foreach ($lineIngredients as $ing) {
+                    $sId = (int)($ing['stock_item_id'] ?? $ing['id'] ?? 0);
+                    $req = round((float)($ing['quantity_required'] ?? $ing['amount'] ?? 0) * $lineQty, 4);
+                    if ($sId > 0 && $req > 0) {
+                        if (!isset($stockDeltas[$sId])) {
+                            $stockDeltas[$sId] = [
+                                'needed' => 0,
+                                'unit' => $ing['unit'] ?? $ing['stock_unit'] ?? 'units',
+                                'name' => $ing['stock_name'] ?? $ing['name'] ?? ''
+                            ];
                         }
+                        $stockDeltas[$sId]['needed'] += $req;
+                        $lineDeductions[] = "-{$req} {$stockDeltas[$sId]['unit']} (ID: {$sId})";
                     }
                 }
 
                 $stmtInsertItem->execute([
                     $orderId,
                     $menuId,
-                    $lineName,
+                    mb_substr($lineName, 0, 100),
                     $lineQty,
                     $linePrice,
                     $subtotal,
@@ -194,11 +207,20 @@ try {
                     $newStock = max(0, round($prevStock - $d['needed'], 4));
                     $stmtUpdateStock->execute([$newStock, $stockId]);
 
-                    $auditReason = "Offline Order {$orderNum}: -{$d['needed']} {$st['unit']}";
-                    if ($uuid !== '') $auditReason .= " [UUID: {$uuid}]";
-                    if (mb_strlen($auditReason) > 255) $auditReason = mb_substr($auditReason, 0, 252) . '...';
+                    $uuidSuffix = ($uuid !== '') ? " [UUID: {$uuid}]" : '';
+                    $auditBody = "Offline Order {$orderNum}: -{$d['needed']} {$st['unit']}";
+                    $maxBodyLen = 255 - mb_strlen($uuidSuffix);
+                    if (mb_strlen($auditBody) > $maxBodyLen) {
+                        $auditBody = mb_substr($auditBody, 0, max(0, $maxBodyLen - 3)) . '...';
+                    }
+                    $auditReason = $auditBody . $uuidSuffix;
 
                     $stmtAuditSale->execute([$stockId, $prevStock, $newStock, $auditReason, $servedBy]);
+
+                    if (!isset($prevBalances[$stockId])) {
+                        $prevBalances[$stockId] = $prevStock;
+                    }
+                    $touchedIds[] = (int)$stockId;
                 }
             }
 

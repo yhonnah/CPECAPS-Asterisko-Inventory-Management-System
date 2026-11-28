@@ -36,12 +36,20 @@ if (file_exists($envPath) && is_readable($envPath)) {
 }
 
 // 2. Resolve database credentials from environment or defaults
-$host    = getenv('DB_HOST') !== false ? getenv('DB_HOST') : 'aste-inventory-aste-inventory-system.j.aivencloud.com';
-$port    = getenv('DB_PORT') !== false ? getenv('DB_PORT') : '13670';
-$dbname  = getenv('DB_NAME') !== false ? getenv('DB_NAME') : 'aste-inventory';
-$user    = getenv('DB_USER') !== false ? getenv('DB_USER') : 'avnadmin';
-$pass    = getenv('DB_PASS') !== false ? getenv('DB_PASS') : 'AVNS_5-LQ3ixBakUHi93eYVK';
-$sslmode = getenv('DB_SSL_MODE') !== false ? getenv('DB_SSL_MODE') : 'require';
+$host    = getenv('DB_HOST') ?: '';
+$port    = getenv('DB_PORT') ?: '3306';
+$dbname  = getenv('DB_NAME') ?: '';
+$user    = getenv('DB_USER') ?: '';
+$pass    = getenv('DB_PASS') ?: '';
+$sslmode = getenv('DB_SSL_MODE') ?: 'require';
+
+if ($host == '' || $dbname == '' || $user == '' || $pass == '') {
+    http_response_code(500);
+    die('Missing required DB_* environment variables. Copy .env.example to .env or configure Vercel env vars.');
+}
+
+$appSecret = getenv('APP_SECRET') ?: hash('sha256', $host . '|' . $dbname . '|' . $pass);
+$asteSessSecret = hash('sha256', 'asterisko_serverless_sess_' . $appSecret);
 
 // 2b. Stateless HMAC-signed session cookie bridge for Vercel Serverless PHP instances
 $asteSessSecret = hash('sha256', 'asterisko_serverless_sess_' . ($pass ?: 'aste_key'));
