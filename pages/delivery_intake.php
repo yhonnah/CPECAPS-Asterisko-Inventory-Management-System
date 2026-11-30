@@ -771,28 +771,170 @@ $pageTitle = 'Deliveries & Intake - Asterisko Inventory';
             }
         }
 
+        const OCR_NON_ITEM_RE = /\b(sub\s*-?\s*total|grand\s*total|total\s*(due|amount|sales|payable)?|amount\s*due|balance|vatable|vat\s*exempt|vat|tax|discount|change|cash|card|gcash|maya|paid|payment|tendered|invoice|receipt|delivery\s*slip|order\s*no|ref\s*no|tin|bir|min|serial|permit|date|time|tel|phone|mobile|address|thank\s*you|received\s*by|prepared\s*by|approved\s*by|customer|sold\s*to|item\s*description)\b/i;
+
+        function normalizeOcrUnit(rawUnit) {
+            if (!rawUnit) return '';
+            const u = rawUnit.toLowerCase().trim();
+            if (['kg', 'kgs', 'kilo', 'kilos'].includes(u)) return 'kg';
+            if (['g', 'gm', 'gms', 'gram', 'grams'].includes(u)) return 'g';
+            if (['l', 'lt', 'ltr', 'liter', 'liters', 'litre', 'litres'].includes(u)) return 'l';
+            if (['ml', 'mls', 'milliliter', 'milliliters'].includes(u)) return 'ml';
+            if (['pc', 'pcs', 'piece', 'pieces'].includes(u)) return 'pcs';
+            return u;
+        }
+
+        function convertQtyForCatalogUnit(qty, detectedUnit, catalogUnit) {
+            const from = normalizeOcrUnit(detectedUnit);
+            const to = normalizeOcrUnit(catalogUnit);
+            if (!from || !to || from === to) {
+                return { qty, convertedNote: '' };
+            }
+            if (from === 'g' && to === 'kg') {
+                return { qty: parseFloat((qty / 1000).toFixed(4)), convertedNote: `Auto-converted ${qty}g → ${(qty / 1000).toFixed(4)}kg` };
+            }
+            if (from === 'ml' && to === 'l') {
+                return { qty: parseFloat((qty / 1000).toFixed(4)), convertedNote: `Auto-converted ${qty}ml → ${(qty / 1000).toFixed(4)}L` };
+            }
+            if (from === 'kg' && to === 'g') {
+                return { qty: parseFloat((qty * 1000).toFixed(4)), convertedNote: `Auto-converted ${qty}kg → ${(qty * 1000).toFixed(4)}g` };
+            }
+            if (from === 'l' && to === 'ml') {
+                return { qty: parseFloat((qty * 1000).toFixed(4)), convertedNote: `Auto-converted ${qty}L → ${(qty * 1000).toFixed(4)}ml` };
+            }
+            return { qty, convertedNote: '' };
+        }
+
+        function extractLineItemFromText(rawText) {
+            let text = rawText.trim();
+            if (text.length <= 2) return null;
+            if (OCR_NON_ITEM_RE.test(text)) return null;
+            // Skip pure date/time or phone lines
+            if (/^\s*\d{1,4}[\/\-]\d{1,2}[\/\-]\d{1,4}\s*$/.test(text)) return null;
+            if (/^\s*\d{1,2}:\d{2}(\s*[ap]m)?\s*$/i.test(text)) return null;
+
+            // Strip "@ 105.00" unit price expressions, currency-prefixed prices, and trailing money columns
+            let working = text
+                .replace(/@\s*(?:₱|php|p\.?)?\s*\d[\d,]*(?:\.\d{1,2})?/gi, ' ')
+                .replace(/(?:₱|php)\s*\d[\d,]*(?:\.\d{1,2})?/gi, ' ')
+                .replace(/\s+\d{1,3}(?:,\d{3})+\.\d{2}\s*$/g, ' ')
+                .replace(/\s+\d+\.\d{2}\s*$/g, (m, offset, str) => {
+                    // Only strip trailing X.XX money column if another number or unit exists earlier on the line
+                    const prefix = str.slice(0, offset);
+                    return /\d/.test(prefix) ? ' ' : m;
+                })
+                .trim();
+
+            let qty = null;
+            let unit = '';
+            let matchedSlice = '';
+
+            // Priority 1: Explicit multiplier ("3x Fresh Milk" or "Fresh Milk 3x")
+            const multLead = working.match(/^\s*(\d+(?:\.\d+)?)\s*[x×]\s+(.+)$/i);
+            const multAny = !multLead ? working.match(/(?:^|\s)(\d+(?:\.\d+)?)\s*[x×](?:\s|$)/i) : null;
+
+            // Priority 2: Standalone quantity + unit (space-bounded so SKU codes like OAT-BARISTA-1L are preserved)
+            const unitMatch = working.match(/(?:^|\s)(\d+(?:\.\d+)?)\s*(kgs?|grams?|gms?|g|liters?|litres?|ltr|lt|l|ml|pcs?|pieces?|boxes?|packs?|bags?|bottles?|btl|cans?|trays?|units?)(?=\s|$)/i);
+
+            // Priority 3: Standalone quantity token (avoiding hyphenated SKUs and 4-digit years)
+            const standaloneMatches = [...working.matchAll(/(?:^|\s)(\d+(?:\.\d+)?)(?=\s|$)/g)]
+                .filter(m => {
+                    const n = parseFloat(m[1]);
+                    return n > 0 && !(Number.isInteger(n) && n >= 1900 && n <= 2099);
+                });
+
+            if (multLead) {
+                qty = parseFloat(multLead[1]);
+                matchedSlice = multLead[0].replace(multLead[2], '');
+                working = multLead[2];
+            } else if (unitMatch) {
+                qty = parseFloat(unitMatch[1]);
+                unit = normalizeOcrUnit(unitMatch[2]);
+                matchedSlice = unitMatch[0];
+                working = working.slice(0, unitMatch.index) + ' ' + working.slice(unitMatch.index + matchedSlice.length);
+            } else if (multAny) {
+                qty = parseFloat(multAny[1]);
+                matchedSlice = multAny[0];
+                working = working.slice(0, multAny.index) + ' ' + working.slice(multAny.index + matchedSlice.length);
+            } else if (standaloneMatches.length > 0) {
+                const pick = standaloneMatches[standaloneMatches.length - 1];
+                qty = parseFloat(pick[1]);
+                working = working.slice(0, pick.index) + ' ' + working.slice(pick.index + pick[0].length);
+            }
+
+            if (qty === null || isNaN(qty) || qty <= 0) return null;
+
+            // Clean description while keeping hyphens inside SKU codes (e.g., OAT-BARISTA-1L)
+            const cleanDesc = working
+                .replace(/[^\w\s-]/g, ' ')
+                .replace(/\s+-\s+/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+
+            if (cleanDesc.length < 3 || !/[a-zA-Z]{2,}/.test(cleanDesc)) return null;
+
+            return { desc: cleanDesc, qty, unit };
+        }
+
         function parseOcrResult(ocrData) {
             const rawLines = Array.isArray(ocrData?.lines) && ocrData.lines.length > 0
                 ? ocrData.lines.map(l => ({ text: (l.text || '').trim(), confidence: typeof l.confidence === 'number' ? l.confidence : 100 }))
                 : String(ocrData?.text || '').split('\n').map(l => ({ text: l.trim(), confidence: 100 }));
 
-            const detected = [];
-
-            rawLines.forEach(entry => {
-                if (entry.text.length <= 2) return;
-                const qtyMatch = entry.text.match(/(\d+(?:\.\d+)?)\s*(kg|g|l|ml|pcs|boxes|packs|unit)?/i);
-                if (qtyMatch) {
-                    const qty = parseFloat(qtyMatch[1]);
-                    const cleanDesc = entry.text.replace(qtyMatch[0], '').replace(/[^\w\s]/gi, ' ').trim();
-                    if (cleanDesc.length >= 3 && qty > 0) {
-                        detected.push({
-                            desc: cleanDesc,
-                            qty: qty,
-                            confidence: Math.round(entry.confidence)
-                        });
+            // Auto-fill Invoice / Ref # if empty and detected in header
+            const invInput = document.getElementById('form-invoice-num');
+            if (invInput && !invInput.value.trim()) {
+                for (const line of rawLines) {
+                    const invMatch = line.text.match(/(?:invoice|inv|receipt|ref)\s*(?:no\.?|#|:)?\s*([a-z0-9][a-z0-9-]{2,})/i);
+                    if (invMatch && /\d/.test(invMatch[1])) {
+                        invInput.value = invMatch[1].toUpperCase();
+                        break;
                     }
                 }
-            });
+            }
+
+            const detected = [];
+
+            for (let i = 0; i < rawLines.length; i++) {
+                const entry = rawLines[i];
+                if (!entry.text || entry.text.length <= 2) continue;
+
+                // Two-line thermal receipt pattern: Line 1 = "Fresh Whole Milk", Line 2 = "3 x 105.00"
+                const nextEntry = rawLines[i + 1];
+                if (
+                    nextEntry &&
+                    !OCR_NON_ITEM_RE.test(entry.text) &&
+                    !/\d/.test(entry.text) &&
+                    /[a-zA-Z]{3,}/.test(entry.text)
+                ) {
+                    const thermalQty = nextEntry.text.match(/^\s*(\d+(?:\.\d+)?)\s*(kgs?|g|l|ml|pcs?)?\s*[x×*]\s*(?:₱|php|p\.?)?\s*\d[\d,]*(?:\.\d{1,2})?/i);
+                    if (thermalQty) {
+                        const qty = parseFloat(thermalQty[1]);
+                        const unit = normalizeOcrUnit(thermalQty[2] || '');
+                        const cleanDesc = entry.text.replace(/[^\w\s-]/g, ' ').replace(/\s+/g, ' ').trim();
+                        if (cleanDesc.length >= 3 && qty > 0) {
+                            detected.push({
+                                desc: cleanDesc,
+                                qty,
+                                unit,
+                                confidence: Math.round(Math.min(entry.confidence, nextEntry.confidence))
+                            });
+                            i++; // consume next line
+                            continue;
+                        }
+                    }
+                }
+
+                const parsed = extractLineItemFromText(entry.text);
+                if (parsed) {
+                    detected.push({
+                        desc: parsed.desc,
+                        qty: parsed.qty,
+                        unit: parsed.unit,
+                        confidence: Math.round(entry.confidence)
+                    });
+                }
+            }
 
             if (detected.length > 0) {
                 renderOcrItems(detected);
@@ -805,9 +947,14 @@ $pageTitle = 'Deliveries & Intake - Asterisko Inventory';
             const tbody = document.getElementById('ocr-table-body');
             tbody.innerHTML = '';
 
-            items.forEach((it, idx) => {
+            items.forEach((it) => {
                 const tr = document.createElement('tr');
                 const matchedInternal = findCatalogMatch(it.desc);
+                const matchedCat = catalogItems.find(c => parseInt(c.id, 10) === parseInt(matchedInternal, 10));
+                const conv = matchedCat
+                    ? convertQtyForCatalogUnit(it.qty, it.unit || '', matchedCat.unit || '')
+                    : { qty: it.qty, convertedNote: '' };
+
                 const conf = typeof it.confidence === 'number' ? it.confidence : 100;
                 const isLowConf = conf > 0 && conf < 70; // TC-40 low-confidence warning threshold
 
@@ -818,19 +965,22 @@ $pageTitle = 'Deliveries & Intake - Asterisko Inventory';
                 const confBadge = isLowConf
                     ? `<div class="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 text-[10px] font-semibold">Low Confidence (${conf}%) - Verify</div>`
                     : '';
+                const convBadge = conv.convertedNote
+                    ? `<div class="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 text-[10px] font-semibold">${escapeHtml(conv.convertedNote)}</div>`
+                    : '';
 
                 tr.innerHTML = `
                     <td>
-                        <input type="text" class="w-full text-xs p-2 rounded-lg bg-slate-50 dark:bg-[#07172C] item-desc ${isLowConf ? 'border border-amber-400' : ''}" value="${escapeHtml(it.desc)}">
-                        ${confBadge}
+                        <input type="text" class="w-full text-xs p-2 rounded-lg bg-slate-50 dark:bg-[#07172C] item-desc ${isLowConf ? 'border border-amber-400' : ''}" value="${escapeHtml(it.desc)}" oninput="syncJson()">
+                        ${confBadge}${convBadge}
                     </td>
                     <td>
-                        <select class="w-full text-xs p-2 rounded-lg bg-slate-50 dark:bg-[#07172C] item-select">
+                        <select class="w-full text-xs p-2 rounded-lg bg-slate-50 dark:bg-[#07172C] item-select" onchange="syncJson()">
                             <option value="0">-- Select Catalog Item --</option>
-                            ${catalogItems.map(c => `<option value="${c.id}" ${matchedInternal === c.id ? 'selected' : ''}>${escapeHtml(c.NAME || c.name)} (${c.unit})</option>`).join('')}
+                            ${catalogItems.map(c => `<option value="${c.id}" ${parseInt(matchedInternal, 10) === parseInt(c.id, 10) ? 'selected' : ''}>${escapeHtml(c.NAME || c.name)} (${c.unit})</option>`).join('')}
                         </select>
                     </td>
-                    <td><input type="number" step="0.0001" class="w-20 text-xs p-2 rounded-lg bg-slate-50 dark:bg-[#07172C] item-qty ${isLowConf ? 'border border-amber-400' : ''}" value="${it.qty}"></td>
+                    <td><input type="number" step="0.0001" class="w-20 text-xs p-2 rounded-lg bg-slate-50 dark:bg-[#07172C] item-qty ${isLowConf ? 'border border-amber-400' : ''}" value="${conv.qty}" oninput="syncJson()"></td>
                     <td><button type="button" onclick="this.closest('tr').remove(); syncJson();" class="btn-icon w-9 h-9 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 font-bold text-base inline-flex items-center justify-center">&times;</button></td>
                 `;
                 tbody.appendChild(tr);
@@ -839,19 +989,41 @@ $pageTitle = 'Deliveries & Intake - Asterisko Inventory';
         }
 
         function findCatalogMatch(desc) {
-            const low = desc.toLowerCase();
+            const low = desc.toLowerCase().trim();
+            if (!low) return 0;
+
             for (const map of knownMappings) {
-                if (low.includes(map.supplier_item_id.toLowerCase()) || map.supplier_item_id.toLowerCase().includes(low)) {
+                const supId = (map.supplier_item_id || '').toLowerCase();
+                if (supId && (low.includes(supId) || supId.includes(low))) {
                     return map.internal_item_id;
                 }
             }
             for (const cat of catalogItems) {
-                const catName = (cat.NAME || cat.name).toLowerCase();
-                if (low.includes(catName) || catName.includes(low)) {
+                const catName = (cat.NAME || cat.name || '').toLowerCase();
+                if (catName && (low.includes(catName) || catName.includes(low))) {
                     return cat.id;
                 }
             }
-            return 0;
+
+            // Token-overlap fallback for partial receipt names (e.g. "Whole Milk" -> "Fresh Whole Milk")
+            const stopWords = new Set(['the', 'and', 'for', 'with', 'pack', 'bag', 'box', 'bottle', 'pcs', 'kg', 'ml']);
+            const descTokens = low.split(/[\s-]+/).filter(t => t.length >= 3 && !stopWords.has(t));
+            if (descTokens.length === 0) return 0;
+
+            let bestId = 0;
+            let bestScore = 0;
+            for (const cat of catalogItems) {
+                const catTokens = (cat.NAME || cat.name || '').toLowerCase().split(/[\s-]+/).filter(t => t.length >= 3 && !stopWords.has(t));
+                const overlap = descTokens.filter(t => catTokens.some(ct => ct === t || ct.includes(t) || t.includes(ct))).length;
+                const score = overlap / descTokens.length;
+                if (overlap >= 2 || (overlap >= 1 && score >= 0.6)) {
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestId = cat.id;
+                    }
+                }
+            }
+            return bestId;
         }
 
         function addManualRow() {
