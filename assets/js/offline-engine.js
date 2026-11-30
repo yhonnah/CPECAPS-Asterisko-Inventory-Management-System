@@ -14,6 +14,7 @@ offlineDb.version(1).stores({
 });
 
 let isSyncInFlight = false;
+let legacyMigrationPromise = null;
 
 function formatLocalSqlTimestamp(date = new Date()) {
     const pad = (n) => String(n).padStart(2, '0');
@@ -282,27 +283,34 @@ async function clearPendingOutboxEntries(actionFilter = null) {
     }
 }
 
-// One-time migration from legacy localStorage count queue into Dexie IndexedDB
-async function migrateLegacyCountQueue() {
-    try {
-        const rawQueue = localStorage.getItem('asterisko_offline_sync_queue');
-        if (rawQueue) {
-            const parsed = JSON.parse(rawQueue);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-                for (const legacyEntry of parsed) {
-                    if (legacyEntry && Array.isArray(legacyEntry.items) && legacyEntry.items.length > 0) {
-                        await queueOfflineStockCount(legacyEntry);
+// One-time migration from legacy localStorage count queue into Dexie IndexedDB (singleton to prevent races)
+function migrateLegacyCountQueue() {
+    if (legacyMigrationPromise) {
+        return legacyMigrationPromise;
+    }
+    legacyMigrationPromise = (async () => {
+        try {
+            const rawQueue = localStorage.getItem('asterisko_offline_sync_queue');
+            if (rawQueue !== null) {
+                // Remove synchronously before awaiting IndexedDB writes so concurrent callers cannot double-migrate
+                localStorage.removeItem('asterisko_offline_sync_queue');
+                const parsed = JSON.parse(rawQueue);
+                if (Array.isArray(parsed) && parsed.length > 0) {
+                    for (const legacyEntry of parsed) {
+                        if (legacyEntry && Array.isArray(legacyEntry.items) && legacyEntry.items.length > 0) {
+                            await queueOfflineStockCount(legacyEntry);
+                        }
                     }
                 }
             }
-            localStorage.removeItem('asterisko_offline_sync_queue');
+            if (localStorage.getItem('asterisko_cached_stock_items') !== null) {
+                localStorage.removeItem('asterisko_cached_stock_items');
+            }
+        } catch (err) {
+            console.warn('Legacy count queue migration skipped:', err);
         }
-        if (localStorage.getItem('asterisko_cached_stock_items') !== null) {
-            localStorage.removeItem('asterisko_cached_stock_items');
-        }
-    } catch (err) {
-        console.warn('Legacy count queue migration skipped:', err);
-    }
+    })();
+    return legacyMigrationPromise;
 }
 
 // 6. Sync Outbox to Cloud Server (api/sync.php)
@@ -373,6 +381,10 @@ async function syncOfflineOutbox(options = {}) {
                 break;
             }
 
+            if (Array.isArray(data.results) && data.results.length > 0) {
+                collectedResults.push(...data.results);
+                await updateLocalStockFromSyncResults(data.results);
+            }
             for (const entry of chunk) {
                 await offlineDb.outbox.update(entry.id, { status: 'synced' });
                 syncedEntriesCount++;
@@ -467,6 +479,9 @@ async function syncOfflineOutbox(options = {}) {
                 pending: remainingPending,
                 results: collectedResults
             });
+        } else if (lastError) {
+            const errMsg = lastError.error || lastError.message || 'Offline sync failed. Refresh or sign in again.';
+            showOfflineToast(`⚠️ ${errMsg}`, 'warning');
         }
         emitOutboxEvent('asterisko:outbox-updated', { synced: syncedEntriesCount, pending: remainingPending });
 

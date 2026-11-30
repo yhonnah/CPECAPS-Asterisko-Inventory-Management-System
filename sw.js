@@ -1,5 +1,5 @@
 // Asterisko PWA Service Worker (Offline-First Cache Engine)
-const CACHE_NAME = 'asterisko-cache-v9';
+const CACHE_NAME = 'asterisko-cache-v10';
 const PRECACHE_ASSETS = [
     '/manifest.json',
     '/assets/logo.png',

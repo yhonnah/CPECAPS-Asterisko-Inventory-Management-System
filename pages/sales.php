@@ -1964,15 +1964,17 @@ $activePage = 'sales';
         async function confirmManualDeduction(event) {
             const select = document.getElementById('manual-item-select');
             const qtyInput = document.getElementById('manual-qty-input');
-            const reasonInput = document.querySelector('input[name="reason"]') || { value: 'Shift quick action' };
+            const reasonInput = document.querySelector('input[name="reason_preset"]:checked') || { value: 'Shift quick action' };
             const selectedOption = select.options[select.selectedIndex];
 
             if (!selectedOption || !selectedOption.value) {
+                if (event) event.preventDefault();
                 alert('Please select an item from stock.');
                 return false;
             }
             const deduct = parseFloat(qtyInput.value || '0');
             if (deduct <= 0 || isNaN(deduct)) {
+                if (event) event.preventDefault();
                 alert('Please enter a valid deduction quantity greater than 0.');
                 return false;
             }
@@ -1981,6 +1983,7 @@ $activePage = 'sales';
             const name = selectedOption.getAttribute('data-name') || '';
 
             if (deduct > currentQty) {
+                if (event) event.preventDefault();
                 alert(`Warning: Deduction quantity (${deduct} ${unit}) exceeds available stock (${currentQty} ${unit}). Please correct.`);
                 return false;
             }
@@ -2009,7 +2012,11 @@ $activePage = 'sales';
                 return false;
             }
 
-            return confirm(`Confirm manual stock deduction of ${deduct} ${unit} from '${name}'?`);
+            if (!confirm(`Confirm manual stock deduction of ${deduct} ${unit} from '${name}'?`)) {
+                if (event) event.preventDefault();
+                return false;
+            }
+            return true;
         }
 
         // -------------------------------------------------------------

@@ -43,16 +43,14 @@ $user    = getenv('DB_USER') ?: '';
 $pass    = getenv('DB_PASS') ?: '';
 $sslmode = getenv('DB_SSL_MODE') ?: 'require';
 
-if ($host == '' || $dbname == '' || $user == '' || $pass == '') {
+if ($host === '' || $dbname === '' || $user === '' || $pass === '') {
     http_response_code(500);
     die('Missing required DB_* environment variables. Copy .env.example to .env or configure Vercel env vars.');
 }
 
+// 2b. Stateless HMAC-signed session cookie bridge for Vercel Serverless PHP instances
 $appSecret = getenv('APP_SECRET') ?: hash('sha256', $host . '|' . $dbname . '|' . $pass);
 $asteSessSecret = hash('sha256', 'asterisko_serverless_sess_' . $appSecret);
-
-// 2b. Stateless HMAC-signed session cookie bridge for Vercel Serverless PHP instances
-$asteSessSecret = hash('sha256', 'asterisko_serverless_sess_' . ($pass ?: 'aste_key'));
 $asteTrackedKeys = ['user_id', 'username', 'role', 'user_role', 'csrf_token', 'flash_message', 'flash_type'];
 
 if (!empty($_COOKIE['ASTE_SESS'])) {

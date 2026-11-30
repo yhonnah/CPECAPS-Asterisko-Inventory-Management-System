@@ -771,7 +771,7 @@ $pageTitle = 'Deliveries & Intake - Asterisko Inventory';
             }
         }
 
-        const OCR_NON_ITEM_RE = /\b(sub\s*-?\s*total|grand\s*total|total\s*(due|amount|sales|payable)?|amount\s*due|balance|vatable|vat\s*exempt|vat|tax|discount|change|cash|card|gcash|maya|paid|payment|tendered|invoice|receipt|delivery\s*slip|order\s*no|ref\s*no|tin|bir|min|serial|permit|date|time|tel|phone|mobile|address|thank\s*you|received\s*by|prepared\s*by|approved\s*by|customer|sold\s*to|item\s*description)\b/i;
+        const OCR_NON_ITEM_RE = /\b(sub\s*-?\s*total|grand\s*total|total\s*(due|amount|sales|payable)?|amount\s*due|balance|vatable|vat\s*exempt|vat\s*reg\s*tin|vat|tax|discount|change|cash|card|gcash|maya|paid|payment|tendered|invoice|receipt|delivery\s*slip|order\s*no|ref\s*no|tin\s*(?:no\.?|#|:)|bir|min\s*(?:no\.?|#|:)|serial|permit|date\s*[:\-]|time\s*[:\-]|tel\s*[:\-]|phone|mobile|address|thank\s*you|received\s*by|prepared\s*by|approved\s*by|customer|sold\s*to|item\s*description)\b/i;
 
         function normalizeOcrUnit(rawUnit) {
             if (!rawUnit) return '';
@@ -899,12 +899,11 @@ $pageTitle = 'Deliveries & Intake - Asterisko Inventory';
                 const entry = rawLines[i];
                 if (!entry.text || entry.text.length <= 2) continue;
 
-                // Two-line thermal receipt pattern: Line 1 = "Fresh Whole Milk", Line 2 = "3 x 105.00"
+                // Two-line thermal receipt pattern: Line 1 = "Oat Milk 1L" or "Fresh Whole Milk", Line 2 = "3 x 105.00"
                 const nextEntry = rawLines[i + 1];
                 if (
                     nextEntry &&
                     !OCR_NON_ITEM_RE.test(entry.text) &&
-                    !/\d/.test(entry.text) &&
                     /[a-zA-Z]{3,}/.test(entry.text)
                 ) {
                     const thermalQty = nextEntry.text.match(/^\s*(\d+(?:\.\d+)?)\s*(kgs?|g|l|ml|pcs?)?\s*[x×*]\s*(?:₱|php|p\.?)?\s*\d[\d,]*(?:\.\d{1,2})?/i);
@@ -1033,14 +1032,14 @@ $pageTitle = 'Deliveries & Intake - Asterisko Inventory';
 
             const tr = document.createElement('tr');
             tr.innerHTML = `
-                <td><input type="text" class="w-full text-xs p-2 rounded-lg bg-slate-50 dark:bg-[#07172C] item-desc" placeholder="Description"></td>
+                <td><input type="text" class="w-full text-xs p-2 rounded-lg bg-slate-50 dark:bg-[#07172C] item-desc" placeholder="Description" oninput="syncJson()"></td>
                 <td>
-                    <select class="w-full text-xs p-2 rounded-lg bg-slate-50 dark:bg-[#07172C] item-select">
+                    <select class="w-full text-xs p-2 rounded-lg bg-slate-50 dark:bg-[#07172C] item-select" onchange="syncJson()">
                         <option value="0">-- Select Catalog Item --</option>
                         ${catalogItems.map(c => `<option value="${c.id}">${escapeHtml(c.NAME || c.name)} (${c.unit})</option>`).join('')}
                     </select>
                 </td>
-                <td><input type="number" step="0.0001" class="w-20 text-xs p-2 rounded-lg bg-slate-50 dark:bg-[#07172C] item-qty" value="1"></td>
+                <td><input type="number" step="0.0001" class="w-20 text-xs p-2 rounded-lg bg-slate-50 dark:bg-[#07172C] item-qty" value="1" oninput="syncJson()"></td>
                 <td><button type="button" onclick="this.closest('tr').remove(); syncJson();" class="btn-icon w-9 h-9 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 font-bold text-base inline-flex items-center justify-center">&times;</button></td>
             `;
             tbody.appendChild(tr);

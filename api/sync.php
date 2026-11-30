@@ -139,7 +139,8 @@ try {
             $totalAmount = max(0, (float)($ord['total_amount'] ?? 0));
             $itemsCount = max(1, (int)($ord['items_count'] ?? 1));
             $notes = trim($ord['notes'] ?? 'Offline Terminal Order');
-            $servedBy = trim($ord['served_by'] ?? $username);
+            // Tie acting user strictly to the authenticated session to preserve audit-trail integrity
+            $servedBy = $username;
             $createdAtRaw = !empty($ord['created_at']) ? (string)$ord['created_at'] : date('Y-m-d H:i:s');
             $createdTs = strtotime($createdAtRaw) ?: time();
             $createdAt = date('Y-m-d H:i:s', $createdTs);
@@ -221,6 +222,18 @@ try {
                         $prevBalances[$stockId] = $prevStock;
                     }
                     $touchedIds[] = (int)$stockId;
+
+                    $results[] = [
+                        'item_id' => (int)$stockId,
+                        'name' => $st['NAME'] ?? $st['name'] ?? '',
+                        'unit' => $st['unit'],
+                        'previous_stock' => $prevStock,
+                        'physical_count' => $newStock,
+                        'variance' => -$d['needed'],
+                        'is_conflict' => false,
+                        'is_duplicate' => false,
+                        'change_type' => 'order_sale'
+                    ];
                 }
             }
 

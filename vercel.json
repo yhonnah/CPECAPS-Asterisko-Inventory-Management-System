@@ -1,5 +1,5 @@
 {
-  "buildCommand": "mkdir -p public && cp -r assets sw.js manifest.json public/",
+  "buildCommand": "mkdir -p public && cp -r assets sw.js manifest.json favicon.ico public/ && cp assets/logo.png public/apple-touch-icon.png",
   "outputDirectory": "public",
   "functions": {
     "api/*.php": {
@@ -8,6 +8,14 @@
     }
   },
   "routes": [
+    {
+      "src": "^/favicon\\.ico$",
+      "dest": "/favicon.ico"
+    },
+    {
+      "src": "^/apple-touch-icon\\.png$",
+      "dest": "/apple-touch-icon.png"
+    },
     {
       "src": "^/assets/(.*)$",
       "dest": "/assets/$1"

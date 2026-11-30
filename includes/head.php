@@ -12,8 +12,9 @@ $pageTitle = $pageTitle ?? 'Asterisko - Inventory Management System';
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Asterisko POS">
 <title><?= htmlspecialchars($pageTitle) ?></title>
-<link rel="icon" type="image/png" href="../assets/logo.png">
-<link rel="apple-touch-icon" href="../assets/logo.png">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" href="/assets/logo.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="manifest" href="/manifest.json">
 
 <!-- Fonts: Plus Jakarta Sans -->
